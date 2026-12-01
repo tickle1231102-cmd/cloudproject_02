@@ -13,6 +13,7 @@ import html
 import json
 import os
 import time
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -26,13 +27,21 @@ from app.logs import log
 from app.persona import DEFAULT_CHARACTER, OPTIONS, build_persona, clean_character
 from app.store.base import make_store
 from app.tools import CITIES
+from app.tracing import make_tracer
 
 settings = load_settings()  # 꼭 필요한 값이 없으면 여기서 종료한다
-llm = make_llm(settings)
+tracer = make_tracer(settings)  # Langfuse 키가 없으면 아무것도 보내지 않는다
+llm = make_llm(settings, tracer)
 store = make_store(settings)
 current_user = Auth(settings)
 
-app = FastAPI(title="AI 친구 에이전트")
+@asynccontextmanager
+async def lifespan(app):
+    yield
+    tracer.shutdown()  # 인스턴스가 내려갈 때(SIGTERM) 아직 보내지 못한 기록을 보낸다
+
+
+app = FastAPI(title="AI 친구 에이전트", lifespan=lifespan)
 
 # 시작 지연 스위치(배포 실습용). 포트는 바로 열지만 정한 시간 동안은 준비 중이라 모든 요청에 503을 돌려준다.
 # AI 서비스가 시작할 때 모델 설정이나 색인을 불러오느라 늦게 준비되는 상황을 흉내 낸다. 기본값 0(끔).
