@@ -3,43 +3,94 @@
 OpenAI와 Gemini는 같은 OpenAI SDK로 부르고, 주소(base_url)와 모델 이름만 다르다.
 Claude는 Anthropic SDK로 따로 부른다. 앱 안에서 쓰는 메시지 형식은 OpenAI 형식이라서, ClaudeLLM이 Claude 형식으로 바꿔 보낸다.
 fake 는 키 없이 화면과 흐름을 확인하거나 테스트할 때 쓰는 가짜 응답이다.
+
+모든 호출은 tracer 로 기록한다(app/tracing.py). Langfuse 키가 없으면 기록하지 않는다. 원문은 보내지 않는다.
 """
+import copy
 import json
 import re
 import time
 
+from app.tracing import NullTracer, describe_messages
 
-class OpenAICompatibleLLM:
+
+class Traced:
+    def with_tracer(self, tracer):
+        """같은 연결을 쓰되, 호출 기록만 이 턴(tracer)의 자식으로 남기는 복사본을 돌려준다."""
+        bound = copy.copy(self)
+        bound.tracer = tracer
+        return bound
+
+
+def openai_usage(response):
+    usage = getattr(response, "usage", None)
+    return {"input_tokens": getattr(usage, "prompt_tokens", None),
+            "output_tokens": getattr(usage, "completion_tokens", None)}
+
+
+def claude_usage(response):
+    usage = getattr(response, "usage", None)
+    return {"input_tokens": getattr(usage, "input_tokens", None),
+            "output_tokens": getattr(usage, "output_tokens", None),
+            "model": getattr(response, "model", None)}
+
+
+class OpenAICompatibleLLM(Traced):
     can_reason = True  # 도구 선택, 기억 정리를 모델에게 맡길 수 있다
 
-    def __init__(self, api_key, model, base_url=None):
+    def __init__(self, api_key, model, base_url=None, tracer=None):
         from openai import OpenAI
 
         self.client = OpenAI(api_key=api_key, base_url=base_url, timeout=60)
         self.model = model
+        self.tracer = tracer or NullTracer()
 
     def complete_json(self, system, user):
         """도구 선택처럼 정해진 형식의 답이 필요할 때. JSON 하나를 받아 dict로 돌려준다."""
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-            response_format={"type": "json_object"},
-        )
-        return json.loads(response.choices[0].message.content)
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        call = self.tracer.start("complete_json", self.model, describe_messages(messages))
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model, messages=messages, response_format={"type": "json_object"})
+            content = response.choices[0].message.content
+            result = json.loads(content)
+        except BaseException as error:  # 취소(CancelledError)도 기록을 닫는다
+            call.fail(error)
+            raise
+        call.finish(len(content), **openai_usage(response))
+        return result
 
     def complete_text(self, messages):
-        response = self.client.chat.completions.create(model=self.model, messages=messages)
-        return response.choices[0].message.content.strip()
+        call = self.tracer.start("complete_text", self.model, describe_messages(messages))
+        try:
+            response = self.client.chat.completions.create(model=self.model, messages=messages)
+            text = response.choices[0].message.content.strip()
+        except BaseException as error:  # 취소(CancelledError)도 기록을 닫는다
+            call.fail(error)
+            raise
+        call.finish(len(text), **openai_usage(response))
+        return text
 
     def chat_stream(self, messages):
         """답을 만들어지는 대로 조금씩 돌려준다(스트리밍)."""
-        response = self.client.chat.completions.create(model=self.model, messages=messages, stream=True)
-        for event in response:
-            if event.choices and event.choices[0].delta.content:
-                yield event.choices[0].delta.content
+        call = self.tracer.start("chat_stream", self.model, describe_messages(messages))
+        chars = 0
+        try:
+            response = self.client.chat.completions.create(model=self.model, messages=messages, stream=True)
+            for event in response:
+                if event.choices and event.choices[0].delta.content:
+                    chars += len(event.choices[0].delta.content)
+                    yield event.choices[0].delta.content
+        except GeneratorExit:  # 받는 쪽이 중간에 그만 읽음(연결 끊김 등)
+            call.finish(chars, stopped=True)
+            raise
+        except BaseException as error:  # 취소(CancelledError)도 기록을 닫는다
+            call.fail(error)
+            raise
+        call.finish(chars)
 
 
-class ClaudeLLM:
+class ClaudeLLM(Traced):
     can_reason = True
 
     # 안전 분류기가 요청을 거절하면, 같은 요청을 다른 Claude 모델이 이어서 답하게 한다.
@@ -49,11 +100,12 @@ class ClaudeLLM:
     MAX_TOKENS = 16000
     REFUSAL_NOTICE = "이 요청에는 답을 만들지 못했어요. 다른 말로 다시 보내 주세요."
 
-    def __init__(self, api_key, model):
+    def __init__(self, api_key, model, tracer=None):
         import anthropic
 
         self.client = anthropic.Anthropic(api_key=api_key, timeout=60)
         self.model = model
+        self.tracer = tracer or NullTracer()
 
     @staticmethod
     def to_claude(messages):
@@ -87,25 +139,54 @@ class ClaudeLLM:
     def complete_json(self, system, user):
         """정해진 형식의 답이 필요할 때. 답에서 JSON 객체 하나를 찾아 dict로 돌려준다."""
         system = system + "\n\n반드시 JSON 객체 하나만 출력한다. 설명이나 코드 블록 표시는 붙이지 않는다."
-        response = self.client.beta.messages.create(**self._request(system, [{"role": "user", "content": user}]))
-        if response.stop_reason == "refusal":
-            raise ValueError("Claude가 요청을 거절했습니다.")
-        return parse_json_object(self._text(response))
+        turns = [{"role": "user", "content": user}]
+        call = self.tracer.start("complete_json", self.model,
+                                 describe_messages([{"role": "system", "content": system}, *turns]))
+        try:
+            response = self.client.beta.messages.create(**self._request(system, turns))
+            if response.stop_reason == "refusal":
+                raise ValueError("Claude가 요청을 거절했습니다.")
+            text = self._text(response)
+            result = parse_json_object(text)
+        except BaseException as error:  # 취소(CancelledError)도 기록을 닫는다
+            call.fail(error)
+            raise
+        call.finish(len(text), **claude_usage(response))
+        return result
 
     def complete_text(self, messages):
         system, turns = self.to_claude(messages)
-        return self._text(self.client.beta.messages.create(**self._request(system, turns)))
+        call = self.tracer.start("complete_text", self.model, describe_messages(messages))
+        try:
+            response = self.client.beta.messages.create(**self._request(system, turns))
+            text = self._text(response)
+        except BaseException as error:  # 취소(CancelledError)도 기록을 닫는다
+            call.fail(error)
+            raise
+        call.finish(len(text), refusal=response.stop_reason == "refusal", **claude_usage(response))
+        return text
 
     def chat_stream(self, messages):
         """답을 만들어지는 대로 조금씩 돌려준다(스트리밍)."""
         system, turns = self.to_claude(messages)
-        with self.client.beta.messages.stream(**self._request(system, turns)) as stream:
-            sent = False
-            for text in stream.text_stream:
-                sent = True
-                yield text
-            if stream.get_final_message().stop_reason == "refusal" and not sent:
-                yield self.REFUSAL_NOTICE
+        call = self.tracer.start("chat_stream", self.model, describe_messages(messages))
+        chars = 0
+        try:
+            with self.client.beta.messages.stream(**self._request(system, turns)) as stream:
+                for text in stream.text_stream:
+                    chars += len(text)
+                    yield text
+                final = stream.get_final_message()
+                refused = final.stop_reason == "refusal"
+                if refused and not chars:
+                    yield self.REFUSAL_NOTICE
+        except GeneratorExit:  # 받는 쪽이 중간에 그만 읽음(연결 끊김 등)
+            call.finish(chars, stopped=True)
+            raise
+        except BaseException as error:  # 취소(CancelledError)도 기록을 닫는다
+            call.fail(error)
+            raise
+        call.finish(chars, refusal=refused, **claude_usage(final))
 
 
 def parse_json_object(text):
@@ -160,9 +241,9 @@ class FakeLLM:
             yield text[i:i + 4]
 
 
-def make_llm(settings):
+def make_llm(settings, tracer=None):
     if settings.provider == "fake":
         return FakeLLM()
     if settings.provider == "claude":
-        return ClaudeLLM(settings.api_key, settings.model)
-    return OpenAICompatibleLLM(settings.api_key, settings.model, settings.base_url)
+        return ClaudeLLM(settings.api_key, settings.model, tracer)
+    return OpenAICompatibleLLM(settings.api_key, settings.model, settings.base_url, tracer)
