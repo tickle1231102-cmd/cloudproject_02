@@ -21,6 +21,8 @@ from app.tools import TOOLS, Context, run_tool
 from app.tracing import start_turn
 
 GREETING_GAP = timedelta(hours=6)  # 마지막 대화 뒤 이만큼 지나면 앱을 열 때 먼저 말을 건다
+TOOL_RESULT_NOTE = ("(방금 가져온 최신 정보다. 이전 대화에서 모른다고 답했더라도, "
+                    "아래 결과가 있으면 이전 답이 아니라 이 결과로 답한다.)")
 
 
 def system_prompt(character, now, location, memories, summary, tool_lines=(), clarify=False):
@@ -30,7 +32,8 @@ def system_prompt(character, now, location, memories, summary, tool_lines=(), cl
     if block:
         parts.append(block)
     if tool_lines:
-        parts.append("[도구 결과]\n" + "\n".join(f"- {line}" for line in tool_lines))
+        # 앞선 대화에서 "모른다"고 답한 적이 있어도 모델이 그 말투를 따라 하지 않고 방금 가져온 결과로 답하게 한다
+        parts.append("[도구 결과]\n" + TOOL_RESULT_NOTE + "\n" + "\n".join(f"- {line}" for line in tool_lines))
     if clarify:
         parts.append("[되묻기]\n사용자가 무엇을 원하는지 확실하지 않다. 짧게 되물어서 확인한다.")
     return "\n\n".join(parts)
