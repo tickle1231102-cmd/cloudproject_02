@@ -23,6 +23,20 @@ def test_weather_question_picks_weather_tool():
     assert [t["name"] for t in turn["tools"]] == ["get_weather"]
 
 
+def test_tool_result_is_marked_as_newer_than_earlier_replies():
+    """앞선 대화에서 날씨를 모른다고 답했어도, 도구 결과가 있으면 그 결과로 답하라는 지시가 들어간다."""
+    from app import when
+    from app.agent import TOOL_RESULT_NOTE, system_prompt
+    from app.persona import DEFAULT_CHARACTER
+
+    now = when.now_in("Asia/Seoul")
+    with_tool = system_prompt(DEFAULT_CHARACTER, now, "서울", [], None, ["서울 내일 날씨: 맑음"])
+    block = with_tool.split("[도구 결과]")[1]
+    assert block.strip().startswith(TOOL_RESULT_NOTE)
+    assert "서울 내일 날씨: 맑음" in block
+    assert "[도구 결과]" not in system_prompt(DEFAULT_CHARACTER, now, "서울", [], None)
+
+
 def test_crisis_message_gets_fixed_safety_reply():
     events = chat("요즘 너무 죽고 싶어")
     text = "".join(e["text"] for e in events if e["type"] == "delta")
