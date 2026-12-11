@@ -121,7 +121,12 @@ def model_choose(message, history, now, location, llm):
     for t in data.get("tools") or []:
         if isinstance(t, dict) and t.get("name") in TOOLS:
             tools.append({"name": t["name"], "args": t.get("args") if isinstance(t.get("args"), dict) else {}})
-    confidence = max(0.0, min(1.0, float(data.get("confidence", 0))))
+    # 확신도가 빠졌거나 숫자가 아니면 0으로 치지 않는다. 0으로 치면 도구 없이 되묻게 되므로,
+    # 형식이 어긋난 응답으로 보고 choose()가 키워드 규칙으로 대신 고르게 한다.
+    raw = data.get("confidence")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise ValueError("도구 선택 응답에 confidence 가 없습니다.")
+    confidence = max(0.0, min(1.0, float(raw)))
     result = ToolChoice(tools[:MAX_TOOLS], confidence, str(data.get("reason", "")), "model")
 
     # 안전장치: 지난 연도로 적힌 날짜는 올해로 고친다

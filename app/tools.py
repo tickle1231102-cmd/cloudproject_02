@@ -13,6 +13,10 @@ from app import when
 from app.logs import log
 
 TIMEOUT = 3.0  # 외부 API 한 번에 기다리는 최대 시간(초)
+# 날씨 API는 Cloud Run 인스턴스가 막 켜졌을 때 연결이 3초를 넘기는 일이 있었다(ConnectTimeout).
+# 연결은 조금 더 기다리고, 시간 초과면 한 번 더 시도한다.
+WEATHER_TIMEOUT = httpx.Timeout(TIMEOUT, connect=5.0)
+WEATHER_RETRIES = 1
 
 # 지역 이름 → 좌표. 공개 지오코딩 API는 한국어 지명을 잘못 찾는 경우가 있어 주요 도시를 직접 적어 둔다.
 CITIES = {
@@ -81,6 +85,17 @@ def day_index(args, ctx, last):
 
 # ── 외부 정보 도구 ────────────────────────────────────────────────
 
+def get_with_retry(url, timeout, retries, params):
+    """시간 초과일 때만 retries 번 더 시도한다. 다른 오류(4xx, 5xx 등)는 바로 올려 보낸다."""
+    for attempt in range(retries + 1):
+        try:
+            return httpx.get(url, timeout=timeout, params=params)
+        except httpx.TimeoutException as error:
+            if attempt == retries:
+                raise
+            log("WARNING", "외부 도구 시간 초과, 다시 시도", attempt=attempt + 1, error=type(error).__name__)
+
+
 def get_weather(args, ctx):
     city = resolve_city(args.get("location"), ctx.location)
     if not city:
@@ -89,7 +104,7 @@ def get_weather(args, ctx):
     if offset is None:
         return ToolResult("get_weather", False, "날씨 예보는 오늘부터 6일 뒤까지만 볼 수 있습니다.")
     lat, lon = CITIES[city]
-    r = httpx.get("https://api.open-meteo.com/v1/forecast", timeout=TIMEOUT, params={
+    r = get_with_retry("https://api.open-meteo.com/v1/forecast", WEATHER_TIMEOUT, WEATHER_RETRIES, {
         "latitude": lat, "longitude": lon, "timezone": ctx.timezone, "forecast_days": 7,
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"})
     r.raise_for_status()
@@ -243,4 +258,5 @@ def run_tool(name, args, ctx):
         return TOOLS[name]["run"](args, ctx)
     except httpx.HTTPError as error:
         log("WARNING", "외부 도구 호출 실패", tool=name, error=type(error).__name__)
-        return ToolResult(name, False, f"{TOOLS[name]['label']} 정보를 지금은 불러오지 못했습니다.")
+        return ToolResult(name, False, f"{TOOLS[name]['label']} 정보를 지금은 불러오지 못했습니다. "
+                                      "정보가 없다고 단정하지 말고, 잠시 뒤 다시 물어봐 달라고 안내한다.")
