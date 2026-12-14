@@ -41,7 +41,9 @@ async def lifespan(app):
     tracer.shutdown()  # 인스턴스가 내려갈 때(SIGTERM) 아직 보내지 못한 기록을 보낸다
 
 
-app = FastAPI(title="AI 친구 에이전트", lifespan=lifespan)
+# FastAPI 0.143 이상은 자체 OpenTelemetry 기록(요청 span)을 만든다. 그 span 이 Langfuse trace 의 부모로 끼어들어
+# chat-turn 이 뿌리가 되지 못하고 기록이 어긋나지 않게 끈다. 우리가 보내는 기록은 app/tracing.py 가 따로 만든다.
+app = FastAPI(title="AI 친구 에이전트", lifespan=lifespan, telemetry={"tracing": False})
 
 # 시작 지연 스위치(배포 실습용). 포트는 바로 열지만 정한 시간 동안은 준비 중이라 모든 요청에 503을 돌려준다.
 # AI 서비스가 시작할 때 모델 설정이나 색인을 불러오느라 늦게 준비되는 상황을 흉내 낸다. 기본값 0(끔).

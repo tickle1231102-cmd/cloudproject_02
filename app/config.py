@@ -41,6 +41,7 @@ class Settings:
     langfuse_public_key: str = ""   # 둘 다 있을 때만 LLM 호출 기록을 켠다(app/tracing.py)
     langfuse_secret_key: str = ""
     langfuse_base_url: str = ""     # 비우면 Langfuse 기본 주소(EU 클라우드)
+    langfuse_capture_text: bool = False  # 개발 환경(local, dev, development)에서만 효과가 있다. 대화 원문도 Langfuse로 보낸다
 
 
 def load_dotenv(path):
@@ -117,6 +118,7 @@ def load_settings():
         langfuse_public_key=os.environ.get("LANGFUSE_PUBLIC_KEY", "").strip(),
         langfuse_secret_key=os.environ.get("LANGFUSE_SECRET_KEY", "").strip(),
         langfuse_base_url=os.environ.get("LANGFUSE_BASE_URL", "").strip().rstrip("/"),
+        langfuse_capture_text=env_flag("LANGFUSE_CAPTURE_TEXT", False),
     )
     log("INFO", "앱을 시작합니다.", provider=settings.provider, model=settings.model, env=settings.env,
         storage=settings.storage, auth=settings.auth, turn_panel=settings.show_turn_panel,

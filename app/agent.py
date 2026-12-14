@@ -63,7 +63,7 @@ def _run_turn(message, uid, llm, store, show_panel, turn, outcome):
     store.add_message(uid, "user", message)
 
     # ① 위기 표현
-    check = turn.step("check-safety", "guardrail")
+    check = turn.step("safety", "guardrail")
     crisis = is_crisis(message)
     check.finish(crisis=crisis)
     if crisis:
@@ -79,8 +79,11 @@ def _run_turn(message, uid, llm, store, show_panel, turn, outcome):
         return
 
     # ② 도구 선택
-    turn.label("choose-tools")
+    turn.label("choose-tools", hold=True)  # 무엇을 골랐는지는 모델 호출이 끝난 뒤에 알 수 있어 같은 관찰에 늦게 붙인다
     choice = choose(message, history, now, settings["location"], llm)
+    turn.settle(model=getattr(llm, "model", None), summary={"message_chars": len(message)},
+                tools=[t["name"] for t in choice.tools], confidence=round(choice.confidence, 2),
+                decided_by=choice.decided_by, action=choice.action)
     outcome.update(action=choice.action, decided_by=choice.decided_by, tools=[t["name"] for t in choice.tools])
     if show_panel:
         yield {"type": "turn", "tools": [{"name": t["name"], "label": TOOLS[t["name"]]["label"], "args": t["args"]}
@@ -93,7 +96,7 @@ def _run_turn(message, uid, llm, store, show_panel, turn, outcome):
     results = []
     for t in choice.tools:
         # 인자에는 약속 내용 같은 개인정보가 있을 수 있어(키 이름도 모델이 정한다) 개수만 남긴다
-        step = turn.step(t["name"], "tool", {"args": len(t["args"])})
+        step = turn.step(f"tool:{t['name']}", "tool", {"args": len(t["args"])})
         try:
             result = run_tool(t["name"], t["args"], ctx)
         except BaseException as error:
@@ -115,7 +118,7 @@ def _run_turn(message, uid, llm, store, show_panel, turn, outcome):
         yield {"type": "context", "memories": [m["text"] for m in memories],
                "summary": summary["text"] if summary else None, "recent_messages": len(history)}
     reply = ""
-    turn.label("generate-reply")
+    turn.label("reply")
     for chunk in llm.chat_stream([{"role": "system", "content": system}, *history, {"role": "user", "content": message}]):
         reply += chunk
         yield {"type": "delta", "text": chunk}
@@ -126,9 +129,9 @@ def _run_turn(message, uid, llm, store, show_panel, turn, outcome):
 
     # ⑤ 기억 정리
     yield {"type": "memory_start"}
-    turn.label("extract-memories")
+    turn.label("memory-update")
     changes = memory.update_memories(store, uid, message, reply, now, llm)
-    turn.label("summarize-conversation")
+    turn.label("memory-summary")
     summarized = memory.maybe_summarize(store, uid, llm)
     outcome.update(memories={k: len(v) for k, v in changes.items()}, summarized=summarized)
     yield {"type": "memory", "added": [m["text"] for m in changes["added"]],
@@ -159,8 +162,8 @@ def greet(uid, llm, store):
         guide.append("처음 만난 사이다. 이름을 넣어 짧게 자기소개를 한다.")
     system += "\n\n[먼저 말 걸기]\n" + " ".join(guide)
     # 실제로 말을 걸 때만 trace 를 만든다(앱을 열 때마다 빈 trace 가 쌓이지 않게)
-    turn, llm = start_turn(llm, "greet-user", uid, {"reminders": len(due), "first_meeting": not last})
-    turn.label("generate-greeting")
+    turn, llm = start_turn(llm, "greeting", uid, {"reminders": len(due), "first_meeting": not last})
+    turn.label("reply")
     try:
         text = llm.complete_text([{"role": "system", "content": system},
                                   {"role": "user", "content": "(앱을 열었다. 먼저 말을 걸어 줘)"}])

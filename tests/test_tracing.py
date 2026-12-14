@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from app.llm import ClaudeLLM, OpenAICompatibleLLM
-from app.tracing import LangfuseTracer, NullTracer, make_tracer, mask_long_strings, pseudonym
+from app.tracing import (LangfuseTracer, NullTracer, client_options, make_tracer, mask_long_strings,
+                         mask_personal_patterns, pseudonym, raw_text_allowed, redact_patterns)
 
 SECRET_TEXT = "내 비밀 일기 내용"
 
@@ -34,8 +35,27 @@ class RecordingTracer:
         return RecordingCall(record)
 
 
+def decoded(value):
+    """SDK 는 값을 JSON 문자열로 저장하고 한글을 \\uXXXX 로 바꿔 둔다. 그대로는 원문을 찾을 수 없어서 풀어서 본다."""
+    if isinstance(value, str):
+        try:
+            return decoded(json.loads(value))
+        except ValueError:
+            return value
+    if isinstance(value, dict):
+        return {k: decoded(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [decoded(v) for v in value]
+    return value
+
+
+def exported_text(exporter):
+    """Langfuse 로 나갈 모든 span 속성을 사람이 읽는 글자로 풀어 한 문자열로 만든다."""
+    return json.dumps([decoded(dict(s.attributes)) for s in exporter.get_finished_spans()], ensure_ascii=False)
+
+
 def no_raw_text(tracer):
-    dumped = json.dumps(tracer.calls, ensure_ascii=False)
+    dumped = json.dumps(tracer.calls, ensure_ascii=False, default=str)  # 첫 글자 시각(datetime)이 들어 있다
     return SECRET_TEXT not in dumped and "비밀" not in dumped
 
 
@@ -77,7 +97,9 @@ def test_openai_stream_records_chars_and_early_stop():
     stream = llm.chat_stream([{"role": "user", "content": SECRET_TEXT}])
     next(stream)
     stream.close()  # 받는 쪽이 중간에 끊음
-    assert tracer.calls[1]["finish"] == {"output_chars": 2, "stopped": True}
+    early = tracer.calls[1]["finish"]
+    assert early.pop("first_token_at") is not None  # 첫 글자는 이미 나왔다
+    assert early == {"output_chars": 2, "stopped": True}
     assert no_raw_text(tracer)
 
 
@@ -139,7 +161,7 @@ def test_tracer_failure_does_not_break_chat():
 
 # ── 실제 Langfuse SDK 로 trace 모양 확인(네트워크 없이 메모리에 받는다) ─────────
 
-def sdk_tracer():
+def sdk_tracer(capture_text=False):
     """SDK 는 public key 하나에 클라이언트 하나를 재사용하므로 테스트마다 다른 키를 쓴다."""
     import uuid
 
@@ -148,10 +170,12 @@ def sdk_tracer():
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     exporter = InMemorySpanExporter()
+    provider = TracerProvider()
     client = Langfuse(public_key=f"pk-lf-test-{uuid.uuid4().hex}", secret_key="sk-lf-test", base_url="http://127.0.0.1:9",
-                      span_exporter=exporter, tracer_provider=TracerProvider(), environment="test",
-                      mask=mask_long_strings)
-    return LangfuseTracer(client), client, exporter
+                      span_exporter=exporter, tracer_provider=provider, environment="test",
+                      **client_options(capture_text))  # 앱과 같은 설정으로 만든다
+    exporter.provider = provider  # 다른 라이브러리가 만든 span 을 흉내 낼 때 쓴다
+    return LangfuseTracer(client, capture_text=capture_text), client, exporter
 
 
 def scripted_openai(tracer):
@@ -187,7 +211,7 @@ def test_chat_turn_is_one_trace_with_named_steps(monkeypatch):
 
     root = by_name["chat-turn"]
     assert root.parent is None
-    assert {"check-safety", "choose-tools", "get_weather", "generate-reply", "extract-memories"} <= set(by_name)
+    assert {"safety", "choose-tools", "tool:get_weather", "reply", "memory-update"} <= set(by_name)
     for span in spans:
         assert span.context.trace_id == root.context.trace_id  # 한 턴 = 한 trace
         assert span.attributes.get("user.id") == pseudonym("user-1")  # 원래 user_id 는 보내지 않는다
@@ -195,10 +219,17 @@ def test_chat_turn_is_one_trace_with_named_steps(monkeypatch):
         if span is not root:
             assert span.parent.span_id == root.context.span_id
     assert by_name["choose-tools"].attributes["langfuse.observation.type"] == "generation"
-    assert by_name["get_weather"].attributes["langfuse.observation.type"] == "tool"
-    assert by_name["generate-reply"].attributes["langfuse.observation.model.name"] == "gpt-test"
+    assert by_name["tool:get_weather"].attributes["langfuse.observation.type"] == "tool"
+    assert by_name["reply"].attributes["langfuse.observation.model.name"] == "gpt-test"
+    # 고른 도구, 확신도, 누가 정했는지가 모델 호출 기록(모델 이름, 토큰)과 같은 관찰에 들어 있다
+    choice = decoded(dict(by_name["choose-tools"].attributes))["langfuse.observation.output"]
+    assert choice["tools"] == ["get_weather"] and choice["confidence"] == 0.9 and choice["decided_by"] == "model"
+    assert by_name["choose-tools"].attributes["langfuse.observation.model.name"] == "gpt-test"
+    assert "langfuse.observation.usage_details" in by_name["choose-tools"].attributes
+    assert decoded(dict(by_name["tool:get_weather"].attributes))["langfuse.observation.output"] == {"ok": True}
+    assert "langfuse.observation.completion_start_time" in by_name["reply"].attributes  # 첫 글자가 나온 시각
 
-    dumped = json.dumps([dict(s.attributes) for s in spans], ensure_ascii=False)
+    dumped = exported_text(exporter)
     assert SECRET_TEXT not in dumped and "user-1" not in dumped and "서울" not in dumped
 
 
@@ -213,7 +244,185 @@ def test_greeting_trace_and_no_trace_when_silent(monkeypatch):
     assert agent.greet("user-2", llm, store) is None  # 방금 말했으니 조용히 있는다 → trace 없음
     client.flush()
     names = [s.name for s in exporter.get_finished_spans()]
-    assert sorted(names) == ["generate-greeting", "greet-user"]
+    assert sorted(names) == ["greeting", "reply"]
+
+
+# ── 개발 환경 전용 원문 스위치 ──────────────────────────────────────────
+
+def capture_settings(env, capture=True):
+    import uuid
+
+    return SimpleNamespace(langfuse_public_key=f"pk-lf-test-{uuid.uuid4().hex}", langfuse_secret_key="sk-lf-test",
+                           langfuse_base_url="http://127.0.0.1:9", env=env, commit="test", langfuse_capture_text=capture)
+
+
+def test_raw_text_allowed_only_in_dev_environments():
+    assert all(raw_text_allowed(capture_settings(env)) for env in ("local", "dev", "Development"))
+    assert not any(raw_text_allowed(capture_settings(env)) for env in ("production", "staging", "test", ""))
+    assert not raw_text_allowed(capture_settings("local", capture=False))  # 스위치를 켜지 않으면 개발 환경이어도 안 보낸다
+
+
+def test_make_tracer_ignores_switch_outside_dev():
+    for env, expected in (("production", False), ("staging", False), ("local", True)):
+        tracer = make_tracer(capture_settings(env))
+        assert isinstance(tracer, LangfuseTracer) and tracer.capture_text is expected
+        tracer.shutdown()
+
+
+def test_raw_text_reaches_langfuse_only_when_switch_is_on():
+    long_text = SECRET_TEXT * 10  # 64자를 넘어서 기본 가림 대상이 되는 길이
+    for on in (False, True):
+        tracer, client, exporter = sdk_tracer(capture_text=on)
+        llm = openai_llm(tracer, response=openai_response(f"{long_text} 답"))
+        llm.complete_text([{"role": "user", "content": long_text}])
+        client.flush()
+        assert (long_text in exported_text(exporter)) is on
+
+
+def test_raw_stream_reply_is_recorded_when_switch_is_on():
+    tracer, client, exporter = sdk_tracer(capture_text=True)
+    llm = openai_llm(tracer, chunks=["안녕", "하세요"])
+    assert "".join(llm.chat_stream([{"role": "user", "content": SECRET_TEXT}])) == "안녕하세요"
+    client.flush()
+    dumped = exported_text(exporter)
+    assert "안녕하세요" in dumped and SECRET_TEXT in dumped
+
+
+# ── fake, choose-tools 합치기, flush, 자동 기록 제외, 패턴 가림, 요구사항 ─────────────
+
+def attrs(span):
+    return decoded(dict(span.attributes))
+
+
+def stub_weather(monkeypatch):
+    from app import tools
+
+    monkeypatch.setitem(tools.TOOLS["get_weather"], "run", lambda args, ctx: tools.ToolResult("get_weather", True, "맑음", {}))
+
+
+def test_fake_llm_records_same_shape_with_model_fake(monkeypatch):
+    from app import agent
+    from app.llm import FakeLLM
+    from app.store.memory_store import MemoryStore
+
+    stub_weather(monkeypatch)
+    tracer, client, exporter = sdk_tracer()
+    list(agent.run_turn("서울 날씨 어때?", "user-4", FakeLLM(delay=0, tracer=tracer), MemoryStore(), False))
+    client.flush()
+    by_name = {s.name: s for s in exporter.get_finished_spans()}
+    assert {"chat-turn", "safety", "choose-tools", "tool:get_weather", "reply"} <= set(by_name)
+    for name in ("choose-tools", "reply"):  # 모델을 부르지 않고 규칙으로 정했어도 generation 이 있고 모델 이름은 fake
+        assert attrs(by_name[name])["langfuse.observation.type"] == "generation"
+        assert attrs(by_name[name])["langfuse.observation.model.name"] == "fake"
+    choice = attrs(by_name["choose-tools"])["langfuse.observation.output"]
+    assert choice["decided_by"] == "rule" and choice["tools"] == ["get_weather"] and choice["confidence"] > 0
+    assert "langfuse.observation.completion_start_time" in by_name["reply"].attributes
+
+
+def test_choose_tools_failure_and_rule_fallback_are_one_observation():
+    from app import agent
+    from app.store.memory_store import MemoryStore
+
+    tracer, client, exporter = sdk_tracer()
+    llm = openai_llm(tracer, error=RuntimeError(SECRET_TEXT))  # 모델 호출이 전부 실패한다
+    with pytest.raises(RuntimeError):
+        list(agent.run_turn("ㅎㅇ", "user-5", llm, MemoryStore(), False))
+    client.flush()
+    found = [s for s in exporter.get_finished_spans() if s.name == "choose-tools"]
+    assert len(found) == 1  # 실패한 모델 호출과 규칙으로 고친 결과가 한 관찰이고, 열린 채로 남지 않는다
+    assert attrs(found[0])["langfuse.observation.level"] == "ERROR"
+    assert attrs(found[0])["langfuse.observation.output"]["decided_by"] == "rule"
+    assert SECRET_TEXT not in exported_text(exporter)
+
+
+def test_turn_end_flushes_without_holding_the_response_long(monkeypatch):
+    import time
+
+    from app import agent, tracing
+    from app.llm import FakeLLM
+    from app.store.memory_store import MemoryStore
+
+    tracer, client, exporter = sdk_tracer()
+    calls = []
+    real_flush = client.flush
+    client.flush = lambda: (calls.append(1), real_flush())[-1]
+    list(agent.run_turn("ㅎㅇ", "user-6", FakeLLM(delay=0, tracer=tracer), MemoryStore(), False))
+    assert calls == [1]  # 응답을 닫기 전, 턴이 끝날 때 한 번 비운다
+
+    monkeypatch.setattr(tracing, "FLUSH_WAIT_SECONDS", 0.2)
+    client.flush = lambda: time.sleep(5)  # Langfuse 가 응답하지 않는 상황
+    started = time.monotonic()
+    list(agent.run_turn("ㅎㅇ", "user-6", FakeLLM(delay=0, tracer=tracer), MemoryStore(), False))
+    assert time.monotonic() - started < 2  # 기다리는 시간에 상한이 있다
+
+
+def test_spans_made_by_other_libraries_are_not_exported():
+    tracer, client, exporter = sdk_tracer()
+    llm_span = exporter.provider.get_tracer("opentelemetry.instrumentation.anthropic")  # 기본 필터가 내보내는 범위
+    with llm_span.start_as_current_span("anthropic.chat") as span:
+        span.set_attribute("gen_ai.request.model", "claude")  # gen_ai.* 속성이 있어도 우리 것이 아니면 내보내지 않는다
+    with exporter.provider.get_tracer("fastapi").start_as_current_span("GET /health"):
+        pass
+    tracer.start("complete_text", "gpt-test", {"messages": 1}).finish(1)
+    client.flush()
+    assert [s.name for s in exporter.get_finished_spans()] == ["llm-complete-text"]
+
+
+def test_redact_patterns_masks_phone_email_card_only():
+    text = ("전화 010-1234-5678, 01012345678, +82 10-1234-5678, 02-123-4567, 031 123 4567, "
+            "메일 a.b+c@mail.example.co.kr, 카드 4111-1111-1111-1111 / 3782 822463 10005")
+    masked = redact_patterns(text)
+    assert not any(ch.isdigit() for ch in masked.replace("[전화번호]", "").replace("[카드번호]", ""))
+    assert masked.count("[전화번호]") == 5 and masked.count("[이메일]") == 1 and masked.count("[카드번호]") == 2
+    ordinary = "3시 30분에 만나, 2026-12-13, 12345, 가격 15000원, 약속 12개"
+    assert redact_patterns(ordinary) == ordinary  # 평범한 숫자는 그대로
+
+
+def test_mask_hook_only_touches_input_output_metadata():
+    from langfuse.types import MaskOtelSpansParams, OtelSpanData, OtelSpanIdentifier
+
+    def span(attributes):
+        return OtelSpanData(trace_id="t", span_id="s", parent_span_id=None, name="x",
+                            instrumentation_scope_name="langfuse-sdk", instrumentation_scope_version=None,
+                            attributes=attributes, resource_attributes={})
+
+    ident = OtelSpanIdentifier(trace_id="t", span_id="s")
+    # user.id 는 숫자만 17자리여도 식별자이므로 건드리지 않는다
+    mixed = span({"langfuse.observation.input": '"010-1234-5678"', "user.id": "u_01234567890123456",
+                  "langfuse.observation.type": "generation"})
+    result = mask_personal_patterns(params=MaskOtelSpansParams(spans={ident: mixed}))
+    patched = result.span_patches[ident].set_attributes
+    assert list(patched) == ["langfuse.observation.input"]  # user.id, type 은 건드리지 않는다
+    assert json.loads(patched["langfuse.observation.input"]) == "[전화번호]"  # SDK 와 같은 JSON 문자열이라 한글은 \uXXXX 로 쓰인다
+    clean = span({"user.id": "u_01234567890123456", "langfuse.observation.input": '"안녕"'})
+    assert mask_personal_patterns(params=MaskOtelSpansParams(spans={ident: clean})) is None
+
+
+def test_personal_patterns_are_masked_before_export_even_when_text_is_on():
+    pii = "010-1234-5678 / kim.min@example.com / 4111 1111 1111 1111"
+    tracer, client, exporter = sdk_tracer(capture_text=True)
+    llm = openai_llm(tracer, response=openai_response(f"답 {pii}"))
+    llm.complete_text([{"role": "user", "content": f"내 연락처는 {pii}"}])
+    client.flush()
+    dumped = exported_text(exporter)
+    for secret in ("010-1234-5678", "kim.min@example.com", "4111 1111 1111 1111"):
+        assert secret not in dumped
+    assert "[전화번호]" in dumped and "[이메일]" in dumped and "[카드번호]" in dumped
+    assert "내 연락처는" in dumped  # 개발 환경에서는 나머지 원문은 남는다
+    # 한글 바로 뒤에 숫자가 이어져도(는 + 010…) 기록이 깨지지 않고 JSON 으로 다시 읽힌다
+    stored = next(s for s in exporter.get_finished_spans()).attributes["langfuse.observation.input"]
+    assert json.loads(stored)[0]["content"].startswith("내 연락처는 [전화번호]")
+
+
+def test_requirements_pin_langfuse_and_require_fastapi_with_telemetry():
+    from importlib.metadata import version
+    from pathlib import Path
+
+    lines = (Path(__file__).resolve().parent.parent / "requirements.txt").read_text().split()
+    pinned = next(line for line in lines if line.startswith("langfuse")).removeprefix("langfuse==")
+    assert pinned and not pinned.startswith(("<", ">", "~")) and version("langfuse") == pinned  # 고정이고, 지금 깔린 버전과 같다
+    fastapi = next(line for line in lines if line.startswith("fastapi>="))  # main.py 의 FastAPI(telemetry=...) 인자가 없는 옛 버전 방지
+    assert tuple(int(part) for part in fastapi.removeprefix("fastapi>=").split(".")) >= (0, 143, 0)
 
 
 def test_failed_turn_marks_root_as_error():
@@ -227,4 +436,4 @@ def test_failed_turn_marks_root_as_error():
     client.flush()
     root = next(s for s in exporter.get_finished_spans() if s.name == "chat-turn")
     assert root.attributes["langfuse.observation.level"] == "ERROR"
-    assert SECRET_TEXT not in json.dumps(dict(root.attributes), ensure_ascii=False)
+    assert SECRET_TEXT not in exported_text(exporter)
