@@ -124,6 +124,30 @@ def describe_messages(messages):
     return {"messages": len(messages), "roles": roles, "chars": chars}
 
 
+# 도구 인자 중 시각과 날짜 값은 어느 환경에서든 남긴다(trace 에서 due_at 같은 값을 직접 보려고).
+# 지역(location), 약속 내용(text), 취소할 약속(query)처럼 글이 들어가는 인자는 개발 환경 스위치가 켜졌을 때만 남는다.
+TIME_ARG_KEYS = ("due_at", "from", "to", "date")
+TIME_VALUE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?")
+
+
+def safe_args(args):
+    """도구 인자에서 시각과 날짜 값만 골라 낸다. 모델이 키 이름과 값을 정하므로 값이 날짜 형식이 아니면 내용을 버린다.
+
+    가린 인자(지역, 약속 내용 등)는 개수만 hidden_args 로 남긴다.
+    """
+    if not isinstance(args, dict):
+        return {}
+    shown = {}
+    for key in TIME_ARG_KEYS:
+        if key in args:
+            value = args[key]
+            shown[key] = value if isinstance(value, str) and TIME_VALUE.fullmatch(value) else "[형식 아님]"
+    hidden = sum(1 for key in args if key not in TIME_ARG_KEYS)
+    if hidden:
+        shown["hidden_args"] = hidden
+    return shown
+
+
 def pseudonym(user_id):
     """로그인 user_id 를 되돌릴 수 없는 짧은 가명으로 바꾼다. 같은 사용자는 늘 같은 가명이 된다."""
     return "u_" + hashlib.sha256(str(user_id).encode()).hexdigest()[:16]

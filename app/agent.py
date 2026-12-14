@@ -18,7 +18,7 @@ from app.persona import DEFAULT_CHARACTER, build_persona
 from app.router import choose
 from app.safety import CRISIS_REPLY, is_crisis
 from app.tools import TOOLS, Context, run_tool
-from app.tracing import start_turn
+from app.tracing import safe_args, start_turn
 
 GREETING_GAP = timedelta(hours=6)  # 마지막 대화 뒤 이만큼 지나면 앱을 열 때 먼저 말을 건다
 TOOL_RESULT_NOTE = ("(방금 가져온 최신 정보다. 이전 대화에서 모른다고 답했더라도, "
@@ -81,10 +81,12 @@ def _run_turn(message, uid, llm, store, show_panel, turn, outcome):
     # ② 도구 선택
     turn.label("choose-tools", hold=True)  # 무엇을 골랐는지는 모델 호출이 끝난 뒤에 알 수 있어 같은 관찰에 늦게 붙인다
     choice = choose(message, history, now, settings["location"], llm)
+    # 인자에는 약속 내용 같은 개인정보가 있다. 시각과 날짜 값만 어느 환경에서든 남기고(safe_args),
+    # 나머지 인자는 원문 스위치가 켜진 개발 환경에서만 그대로 남긴다
     chosen = {"tools": [t["name"] for t in choice.tools], "confidence": round(choice.confidence, 2),
-              "decided_by": choice.decided_by, "action": choice.action}
-    if turn.capture_text:  # 인자에는 약속 내용 같은 개인정보가 있어 원문 스위치가 켜진 개발 환경에서만 남긴다
-        chosen["calls"] = [{"tool": t["name"], "args": t["args"]} for t in choice.tools]
+              "decided_by": choice.decided_by, "action": choice.action,
+              "calls": [{"tool": t["name"], "args": t["args"] if turn.capture_text else safe_args(t["args"])}
+                        for t in choice.tools]}
     turn.settle(model=getattr(llm, "model", None), summary={"message_chars": len(message)}, **chosen)
     outcome.update(action=choice.action, decided_by=choice.decided_by, tools=[t["name"] for t in choice.tools])
     if show_panel:
@@ -98,8 +100,8 @@ def _run_turn(message, uid, llm, store, show_panel, turn, outcome):
     results = []
     for t in choice.tools:
         # 인자와 결과 문장에는 약속 내용 같은 개인정보가 있을 수 있다(키 이름도 모델이 정한다).
-        # 원문 스위치가 켜진 개발 환경에서만 그대로 남기고, 그 밖에는 인자 개수와 성공 여부만 남긴다
-        step = turn.step(f"tool:{t['name']}", "tool", {"args": t["args"] if turn.capture_text else len(t["args"])})
+        # 인자는 시각과 날짜 값만 어느 환경에서든 남기고, 전부 그대로 남기는 것과 결과 문장은 원문 스위치가 켜진 개발 환경에서만 한다
+        step = turn.step(f"tool:{t['name']}", "tool", {"args": t["args"] if turn.capture_text else safe_args(t["args"])})
         try:
             result = run_tool(t["name"], t["args"], ctx)
         except BaseException as error:

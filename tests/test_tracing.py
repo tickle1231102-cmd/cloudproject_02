@@ -9,7 +9,7 @@ import pytest
 
 from app.llm import ClaudeLLM, OpenAICompatibleLLM
 from app.tracing import (LangfuseTracer, NullTracer, client_options, make_tracer, mask_long_strings,
-                         mask_personal_patterns, pseudonym, raw_text_allowed, redact_patterns)
+                         mask_personal_patterns, pseudonym, raw_text_allowed, redact_patterns, safe_args)
 
 SECRET_TEXT = "내 비밀 일기 내용"
 
@@ -178,9 +178,9 @@ def sdk_tracer(capture_text=False):
     return LangfuseTracer(client, capture_text=capture_text), client, exporter
 
 
-def scripted_openai(tracer):
+def scripted_openai(tracer, tool="get_weather", args=None):
     """도구 선택 → 답 스트리밍 → 기억 정리 순서로 정해진 답을 돌려준다."""
-    replies = iter([json.dumps({"tools": [{"name": "get_weather", "args": {"city": "서울"}}],
+    replies = iter([json.dumps({"tools": [{"name": tool, "args": {"city": "서울"} if args is None else args}],
                                 "confidence": 0.9, "reason": "날씨"}),
                     json.dumps({"add": [], "update": [], "remove": []})])
 
@@ -302,11 +302,12 @@ def run_weather_turn(monkeypatch, capture_text):
 
 
 def test_tool_args_and_result_are_recorded_only_when_switch_is_on(monkeypatch):
-    # 스위치가 꺼져 있으면(staging, production 포함) 인자 개수와 성공 여부만 나간다
+    # 스위치가 꺼져 있으면(staging, production 포함) 지역 같은 글 인자와 결과 문장은 나가지 않고 개수와 성공 여부만 나간다
     by_name, exporter = run_weather_turn(monkeypatch, capture_text=False)
-    assert attrs(by_name["tool:get_weather"])["langfuse.observation.input"] == {"args": 1}
+    assert attrs(by_name["tool:get_weather"])["langfuse.observation.input"] == {"args": {"hidden_args": 1}}
     assert attrs(by_name["tool:get_weather"])["langfuse.observation.output"] == {"ok": True}
-    assert "calls" not in attrs(by_name["choose-tools"])["langfuse.observation.output"]
+    assert attrs(by_name["choose-tools"])["langfuse.observation.output"]["calls"] == [
+        {"tool": "get_weather", "args": {"hidden_args": 1}}]
     assert "서울" not in exported_text(exporter) and "연락처" not in exported_text(exporter)
 
     # 개발 환경에서 스위치를 켜면 고른 도구와 인자, 실행 인자와 결과 문장이 나간다. 전화번호는 그래도 가린다
@@ -318,6 +319,36 @@ def test_tool_args_and_result_are_recorded_only_when_switch_is_on(monkeypatch):
     assert tool["langfuse.observation.input"] == {"args": {"city": "서울"}}
     assert tool["langfuse.observation.output"] == {"ok": True, "summary": "서울 맑음 연락처 [전화번호]"}
     assert "010-1234-5678" not in exported_text(exporter)
+
+
+def test_safe_args_keeps_only_well_formed_time_values():
+    assert safe_args({"text": "병원 가기", "due_at": "2026-12-15T09:00:00+09:00"}) == {
+        "due_at": "2026-12-15T09:00:00+09:00", "hidden_args": 1}
+    assert safe_args({"from": "2026-01-01", "to": "2026-12-31"}) == {"from": "2026-01-01", "to": "2026-12-31"}
+    assert safe_args({"date": "2026-12-15", "location": "서울"}) == {"date": "2026-12-15", "hidden_args": 1}
+    # 모델이 시각 자리에 글을 넣으면 내용을 버린다. 값이 문자열이 아니어도 마찬가지
+    assert safe_args({"due_at": "내일 병원 갈 때"}) == {"due_at": "[형식 아님]"}
+    assert safe_args({"due_at": 12345, "to": ["2026-12-31"]}) == {"due_at": "[형식 아님]", "to": "[형식 아님]"}
+    assert safe_args({}) == {} and safe_args(None) == {}
+
+
+def test_reminder_time_is_recorded_in_every_environment_but_text_is_not(monkeypatch):
+    from app import agent, tools
+    from app.store.memory_store import MemoryStore
+
+    monkeypatch.setitem(tools.TOOLS["create_reminder"], "run",
+                        lambda args, ctx: tools.ToolResult("create_reminder", True, "약속을 저장했습니다: '병원 가기'", {}))
+    due = "2026-12-15T09:00:00+09:00"
+    tracer, client, exporter = sdk_tracer(capture_text=False)  # staging, production 과 같은 상태
+    llm = scripted_openai(tracer, "create_reminder", {"text": "병원 가기", "due_at": due})
+    list(agent.run_turn("내일 아침 9시 병원 약속 잡아 줘", "user-7", llm, MemoryStore(), False))
+    client.flush()
+    by_name = {s.name: s for s in exporter.get_finished_spans()}
+    expected = {"due_at": due, "hidden_args": 1}  # 시각 값은 보이고, 약속 내용(text)은 개수로만
+    assert attrs(by_name["tool:create_reminder"])["langfuse.observation.input"] == {"args": expected}
+    assert attrs(by_name["choose-tools"])["langfuse.observation.output"]["calls"] == [
+        {"tool": "create_reminder", "args": expected}]
+    assert "병원" not in exported_text(exporter)  # 약속 내용과 결과 문장은 나가지 않는다
 
 
 # ── fake, choose-tools 합치기, flush, 자동 기록 제외, 패턴 가림, 요구사항 ─────────────
