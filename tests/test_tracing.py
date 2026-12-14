@@ -288,6 +288,38 @@ def test_raw_stream_reply_is_recorded_when_switch_is_on():
     assert "안녕하세요" in dumped and SECRET_TEXT in dumped
 
 
+def run_weather_turn(monkeypatch, capture_text):
+    """날씨 도구를 고르고 실행하는 한 턴. 결과 문장에 전화번호를 넣어 가림도 함께 본다."""
+    from app import agent, tools
+    from app.store.memory_store import MemoryStore
+
+    monkeypatch.setitem(tools.TOOLS["get_weather"], "run",
+                        lambda args, ctx: tools.ToolResult("get_weather", True, "서울 맑음 연락처 010-1234-5678", {}))
+    tracer, client, exporter = sdk_tracer(capture_text=capture_text)
+    list(agent.run_turn("서울 날씨 어때?", "user-6", scripted_openai(tracer), MemoryStore(), False))
+    client.flush()
+    return {s.name: s for s in exporter.get_finished_spans()}, exporter
+
+
+def test_tool_args_and_result_are_recorded_only_when_switch_is_on(monkeypatch):
+    # 스위치가 꺼져 있으면(staging, production 포함) 인자 개수와 성공 여부만 나간다
+    by_name, exporter = run_weather_turn(monkeypatch, capture_text=False)
+    assert attrs(by_name["tool:get_weather"])["langfuse.observation.input"] == {"args": 1}
+    assert attrs(by_name["tool:get_weather"])["langfuse.observation.output"] == {"ok": True}
+    assert "calls" not in attrs(by_name["choose-tools"])["langfuse.observation.output"]
+    assert "서울" not in exported_text(exporter) and "연락처" not in exported_text(exporter)
+
+    # 개발 환경에서 스위치를 켜면 고른 도구와 인자, 실행 인자와 결과 문장이 나간다. 전화번호는 그래도 가린다
+    by_name, exporter = run_weather_turn(monkeypatch, capture_text=True)
+    choice = attrs(by_name["choose-tools"])["langfuse.observation.output"]
+    assert choice["tools"] == ["get_weather"]
+    assert choice["calls"] == [{"tool": "get_weather", "args": {"city": "서울"}}]
+    tool = attrs(by_name["tool:get_weather"])
+    assert tool["langfuse.observation.input"] == {"args": {"city": "서울"}}
+    assert tool["langfuse.observation.output"] == {"ok": True, "summary": "서울 맑음 연락처 [전화번호]"}
+    assert "010-1234-5678" not in exported_text(exporter)
+
+
 # ── fake, choose-tools 합치기, flush, 자동 기록 제외, 패턴 가림, 요구사항 ─────────────
 
 def attrs(span):
