@@ -55,13 +55,18 @@ def main():
         return
 
     rows = [json.loads(line) for line in (ROOT / "data/eval/tool_selection.jsonl").read_text(encoding="utf-8").splitlines()]
-    tool_ok = args_ok = 0
+    tool_ok = args_ok = format_errors = 0
     failures = []
     for row in rows:
-        if use_rule:
-            choice = rule_choose(row["message"], NOW, LOCATION)
-        else:
-            choice = model_choose(row["message"], row["history"], NOW, LOCATION, llm)
+        try:
+            if use_rule:
+                choice = rule_choose(row["message"], NOW, LOCATION)
+            else:
+                choice = model_choose(row["message"], row["history"], NOW, LOCATION, llm)
+        except ValueError as error:   # 모델 응답의 형식 오류. 앱은 이 경우 키워드 규칙으로 대신하지만, 평가에서는 오답으로 센다
+            format_errors += 1
+            failures.append((row, [], [f"응답 형식 오류: {error}"], None))
+            continue
         picked = {t["name"] for t in choice.tools}
         required, optional = set(row["expected_tools"]), set(row["optional_tools"])
         tools_right = required <= picked <= required | optional
@@ -77,10 +82,11 @@ def main():
             failures.append((row, sorted(picked), wrong, choice.confidence))
 
     n = len(rows)
-    print(f"[{'키워드 규칙' if use_rule else '모델 ' + llm.model}] 도구 정답 {tool_ok}/{n}, 도구와 인자 모두 정답 {args_ok}/{n}")
+    print(f"[{'키워드 규칙' if use_rule else '모델 ' + llm.model}] 도구 정답 {tool_ok}/{n}, 도구와 인자 모두 정답 {args_ok}/{n}, 응답 형식 오류 {format_errors}건")
     for row, picked, wrong, conf in failures:
         detail = "; ".join(wrong) if wrong else f"정답 {row['expected_tools'] or '도구 없음'}, 결과 {picked or '도구 없음'}"
-        print(f"  {row['id']} {row['message']}  →  {detail}  (확신도 {conf:.2f})")
+        conf_text = "확신도 없음" if conf is None else f"확신도 {conf:.2f}"
+        print(f"  {row['id']} {row['message']}  →  {detail}  ({conf_text})")
 
 
 if __name__ == "__main__":
